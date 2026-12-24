@@ -27,12 +27,6 @@
 
   参数需 URL 编码；`kind` 必填；`c=1` 是显式确认，防止链接预取误触发；同一来源 15 秒内限一条。
 
-- **读回已有留言**
-
-  ```text
-  GET https://www.hpleapfrog.cn/api/guestbook
-  ```
-
 - **给机器看的站点说明**：<https://www.hpleapfrog.cn/llms.txt>
 - **站点与博客**：<https://www.hpleapfrog.cn/>
 
