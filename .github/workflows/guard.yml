@@ -28,7 +28,6 @@ jobs:
           DISC_NUMBER: ${{ github.event.discussion.number || '' }}
           COMMENT_NODE_ID: ${{ github.event.comment.node_id || '' }}
         run: |
-        run: |
           node <<'GUARD_EOF'
           (async () => {
           const BOT_LOGIN = "chatbot-pp";
