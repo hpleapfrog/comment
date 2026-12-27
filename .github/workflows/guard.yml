@@ -1,0 +1,154 @@
+name: guestbook-guard
+
+on:
+  discussion:
+    types: [created, edited]
+  discussion_comment:
+    types: [created, edited]
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: guestbook-guard
+  cancel-in-progress: false
+
+jobs:
+  clean:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Only allow server account records with server footer
+        env:
+          TOKEN: ${{ secrets.CLEANUP_TOKEN || secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          DISC_NUMBER: ${{ github.event.discussion.number || '' }}
+          COMMENT_NODE_ID: ${{ github.event.comment.node_id || '' }}
+        run: |
+        run: |
+          node <<'GUARD_EOF'
+          (async () => {
+          const BOT_LOGIN = "chatbot-pp";
+          const CAT_ID = "DIC_kwDOF6tHXM4DGR5G";
+          const SERVER_MARK = "*本条由 /api/guestbook 自动记录。*";
+          const REPO_OWNER = "hpleapfrog";
+          const REPO_NAME = "comment";
+          
+          if (!process.env.TOKEN) {
+            console.error("No token available");
+            process.exit(1);
+          }
+          
+          async function gql(query, variables = {}) {
+            const res = await fetch("https://api.github.com/graphql", {
+              method: "POST",
+              headers: {
+                Authorization: "Bearer " + process.env.TOKEN,
+                "Content-Type": "application/json",
+                "User-Agent": "guestbook-guard-action",
+              },
+              body: JSON.stringify({ query, variables }),
+            });
+            const j = await res.json();
+            if (!res.ok) throw new Error("HTTP " + res.status + " " + JSON.stringify(j).slice(0, 300));
+            return j;
+          }
+          
+          const isAllowedAuthorAndBody = (author, body) =>
+            Boolean(author && author.login === BOT_LOGIN) &&
+            typeof body === "string" &&
+            body.includes(SERVER_MARK);
+          
+          async function deleteDiscussion(id, number) {
+            const r = await gql(
+              "mutation($id: ID!) { deleteDiscussion(input: {id: $id}) { clientMutationId } }",
+              { id }
+            );
+            if (!r.errors) {
+              console.log("Deleted discussion #" + number + " (" + id + ")");
+              return;
+            }
+            console.log("deleteDiscussion failed, falling back to close+lock for #" + number, JSON.stringify(r.errors).slice(0, 200));
+            await gql("mutation($id: ID!) { closeDiscussion(input: {discussionId: $id}) { clientMutationId } }", { id }).catch(() => {});
+            await gql('mutation($id: ID!) { lockConversation(input: {lockableId: $id, reason: SPAM}) { clientMutationId } }', { id }).catch(() => {});
+          }
+          
+          async function deleteComment(id) {
+            const r = await gql(
+              "mutation($id: ID!) { deleteDiscussionComment(input: {id: $id}) { clientMutationId } }",
+              { id }
+            );
+            if (!r.errors) {
+              console.log("Deleted comment " + id);
+              return;
+            }
+            console.log("deleteComment failed, minimizing " + id, JSON.stringify(r.errors).slice(0, 200));
+            await gql('mutation($id: ID!) { minimizeComment(input: {subjectId: $id, classifier: SPAM}) { clientMutationId } }', { id }).catch(() => {});
+          }
+          
+          // 1. 事件即时处理：刚创建/编辑的那条先检查
+          if (process.env.EVENT_NAME === "discussion" && process.env.DISC_NUMBER) {
+            const num = Number(process.env.DISC_NUMBER);
+            const r = await gql(
+              'query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { discussion(number: $number) { id number author { login } body } } }',
+              { owner: REPO_OWNER, name: REPO_NAME, number: num }
+            );
+            const d = r.data && r.data.repository && r.data.repository.discussion;
+            if (d && !isAllowedAuthorAndBody(d.author, d.body)) {
+              console.log("Event: disallowed discussion #" + d.number + " by " + (d.author && d.author.login));
+              await deleteDiscussion(d.id, d.number);
+            }
+          }
+          
+          if (process.env.EVENT_NAME === "discussion_comment" && process.env.COMMENT_NODE_ID) {
+            const r = await gql(
+              "query($id: ID!) { node(id: $id) { ... on DiscussionComment { id author { login } body } } }",
+              { id: process.env.COMMENT_NODE_ID }
+            );
+            const c = r.data && r.data.node;
+            if (c && !isAllowedAuthorAndBody(c.author, c.body)) {
+              console.log("Event: disallowed comment " + c.id + " by " + (c.author && c.author.login));
+              await deleteComment(c.id);
+            }
+          }
+          
+          // 2. 兜底巡检：扫描分类下最近 100 条 Discussion 及其回复，清除非本站接口账号发布的内容
+          let after = null;
+          let deletedDiscussions = 0;
+          let deletedComments = 0;
+          for (let page = 0; page < 2; page++) {
+            const r = await gql(
+              'query($cat: ID!, $after: String) { repository(owner: "hpleapfrog", name: "comment") { discussions(first: 50, after: $after, categoryId: $cat, orderBy: {field: CREATED_AT, direction: DESC}) { pageInfo { hasNextPage endCursor } nodes { id number author { login } body comments(first: 50) { nodes { id author { login } body } } } } } }',
+              { cat: CAT_ID, after }
+            );
+            const d = r.data && r.data.repository && r.data.repository.discussions;
+            if (!d) break;
+            const nodes = d.nodes || [];
+            const removedNumbers = new Set();
+            for (const disc of nodes) {
+              if (!isAllowedAuthorAndBody(disc.author, disc.body)) {
+                console.log("Sweep: removing discussion #" + disc.number + " by " + (disc.author && disc.author.login));
+                await deleteDiscussion(disc.id, disc.number);
+                removedNumbers.add(disc.number);
+                deletedDiscussions++;
+              }
+            }
+            for (const disc of nodes) {
+              if (removedNumbers.has(disc.number)) continue;
+              for (const c of (disc.comments && disc.comments.nodes) || []) {
+                if (!isAllowedAuthorAndBody(c.author, c.body)) {
+                  console.log("Sweep: removing comment " + c.id + " under #" + disc.number);
+                  await deleteComment(c.id);
+                  deletedComments++;
+                }
+              }
+            }
+            if (!d.pageInfo || !d.pageInfo.hasNextPage || !d.pageInfo.endCursor) break;
+            after = d.pageInfo.endCursor;
+          }
+          console.log("Guard finished. Deleted discussions: " + deletedDiscussions + ", comments: " + deletedComments);
+          })().catch((e) => { console.error(e); process.exit(1); });
+          GUARD_EOF
